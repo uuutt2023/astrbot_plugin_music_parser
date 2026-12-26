@@ -43,6 +43,8 @@ class ParsersConfig:
 class QualityConfig:
     netease_level: str = "lossless"
     tencent_level: str = "flac"
+    # v0.4.1：下载失败时自动降音质重试（关掉就只试一次）
+    auto_fallback: bool = True
 
 
 @dataclass
@@ -111,6 +113,9 @@ class CacheConfig:
     enable_cache: bool = True
     cache_dir: str = ""
     cleanup_after: int = 600
+    # v0.4.1：下载超时 / 重试次数（原来写死 60s + 只试一次）
+    download_timeout: int = 120
+    download_retries: int = 1
 
 
 @dataclass
@@ -152,6 +157,7 @@ class ConfigManager:
         self.quality = QualityConfig(
             netease_level=q.get("netease_level", "lossless"),
             tencent_level=q.get("tencent_level", "flac"),
+            auto_fallback=bool(q.get("auto_fallback", True)),
         )
 
         t = raw.get("trigger") or {}
@@ -237,6 +243,8 @@ class ConfigManager:
             enable_cache=bool(c.get("enable_cache", True)),
             cache_dir=str(c.get("cache_dir", "") or ""),
             cleanup_after=int(c.get("cleanup_after", 600)),
+            download_timeout=max(10, min(int(c.get("download_timeout", 120) or 120), 600)),
+            download_retries=max(0, min(int(c.get("download_retries", 1) or 0), 5)),
         )
 
         self.debug = DebugConfig(verbose_log=bool((raw.get("debug") or {}).get("verbose_log", False)))

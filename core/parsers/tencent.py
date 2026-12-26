@@ -9,7 +9,7 @@ import asyncio
 import os
 import re
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..logger import get_logger
 from ..lyric_tools import plain_lyric
@@ -51,6 +51,8 @@ class TencentParser(BaseParser):
     def __init__(self, cookie_str: str, quality: str = "flac", **_: Any):
         super().__init__(api_base="inproc://tencent", http=None, quality=quality, timeout=30)
         self.cookie_str = cookie_str or ""
+        # 最近一次解析的 QQ 链接：下载失败时用它重新取直链
+        self._last_qq_url: str = ""
 
     async def health_check(self) -> bool:
         return bool(self.cookie_str)
@@ -62,6 +64,7 @@ class TencentParser(BaseParser):
         qq_url = self._build_url(identifier)
         if not qq_url:
             return SongMetadata.from_error(self.name, identifier, "无法识别 QQ 音乐链接")
+        self._last_qq_url = qq_url
 
         if not self.cookie_str:
             return SongMetadata.from_error(
@@ -110,6 +113,27 @@ class TencentParser(BaseParser):
     async def search(self, keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
         # vendor tencent_url 没有搜索接口
         return []
+
+    async def refetch_audio_url(self, level: str) -> Optional[Dict[str, Any]]:
+        """按指定音质重新取一条 QQ 音乐直链（下载失败降级用）。"""
+        qq_url = self._last_qq_url
+        if not qq_url or not self.cookie_str:
+            return None
+        try:
+            info = await asyncio.to_thread(
+                _get_music_url, self.cookie_str, qq_url, level
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"QQ 音乐重新取直链失败 (level={level}): {e}")
+            return None
+        if not info or not info.get("url"):
+            return None
+        return {
+            "url": info["url"],
+            "format": self._guess_ext(info["url"]),
+            "size": int(info.get("size") or 0),
+            "level": level,
+        }
 
     def _pick_audio(self, music_urls: Dict[str, Any]) -> Dict[str, Any] | None:
         if not music_urls:
@@ -191,6 +215,22 @@ def _get_music_urls(cookie_str: str, qq_url: str) -> Dict[str, Any]:
         except Exception:
             pass
     return results
+
+
+def _get_music_url(cookie_str: str, qq_url: str, file_type: str) -> Dict[str, Any]:
+    """按指定 file_type（flac/320/128/ape…）取一条直链。"""
+    QQMusic = _get_qq_music_class()
+    qq = QQMusic()
+    qq.set_cookies(cookie_str)
+    song_mid = qq.ids(qq_url)
+    if not song_mid:
+        return {}
+    try:
+        int(song_mid)
+        return {}  # sid 模式拿不到直链
+    except ValueError:
+        mid = song_mid
+    return qq.get_music_url(mid, file_type) or {}
 
 
 def _get_lyric(cookie_str: str, qq_url: str) -> Dict[str, Any]:

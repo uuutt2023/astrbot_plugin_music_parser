@@ -80,6 +80,12 @@
           "atmos_51"
         ],
         "default": "flac"
+      },
+      "auto_fallback": {
+        "description": "下载失败自动降音质",
+        "hint": "直链下载超时时，先用同音质重新取一条新直链（网易云直链带签名，重取会拿到新地址），仍失败再逐级降音质（无损→极高→标准）。关掉就只试一次",
+        "type": "bool",
+        "default": true
       }
     },
     "type": "object"
@@ -293,6 +299,18 @@
         "description": "发送后清理延时（秒）",
         "type": "int",
         "default": 600
+      },
+      "download_timeout": {
+        "description": "音频下载超时（秒）",
+        "hint": "单次下载的总超时。默认 120 秒（原来写死 60 秒，无损大文件容易下不完）。CDN 慢可以调大",
+        "type": "int",
+        "default": 120
+      },
+      "download_retries": {
+        "description": "下载失败重试次数",
+        "hint": "每轮都会先试 https 再退回 http。默认重试 1 轮（最多 4 次请求）",
+        "type": "int",
+        "default": 1
       }
     },
     "type": "object"

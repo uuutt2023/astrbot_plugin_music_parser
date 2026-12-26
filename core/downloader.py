@@ -33,6 +33,38 @@ _DOWNLOAD_HEADERS = {
 }
 
 
+# 下载相关的默认参数。
+#
+# v0.4.1 修复（实机日志）：
+#   "[download] 失败: http://m801.music.126.net/...flac -> TimeoutError"
+# 单首 60s 顶死 + 只试一次 + 只试 http，于是网易云 CDN 一抖动整首歌就没了。
+# 现在：超时可配（默认 120s）、https 优先、失败重试。
+_DEFAULT_TIMEOUT = 120          # 单次下载总超时（秒）
+_DEFAULT_CONNECT_TIMEOUT = 15   # 建连超时（秒）
+_DEFAULT_RETRIES = 1            # 失败后额外重试次数（每轮都会换候选 URL）
+
+
+def url_candidates(url: str) -> list[str]:
+    """同一个资源的候选下载地址。
+
+    网易云 / QQ 音乐的 CDN 直链经常是 http://，实测部分环境下 http 连接能建上
+    但迟迟不下数据（表现为 TimeoutError）。https 通常更稳，所以**优先试 https**，
+    失败再退回原始 http 地址。顺序去重，不会因为已经是 https 而重复请求。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+    if raw.startswith("http://"):
+        out.append("https://" + raw[len("http://"):])
+    out.append(raw)
+    seen: list[str] = []
+    for item in out:
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
 def safe_filename(name: str, ext: str = "") -> str:
     cleaned = _SAFE_NAME.sub("_", (name or "audio").strip())[:80]
     if not cleaned:
@@ -58,11 +90,18 @@ class DownloadManager:
         cleanup_after: int = 600,
         session: Optional[aiohttp.ClientSession] = None,
         cookie_pairs: Optional[dict] = None,
+        timeout: int = _DEFAULT_TIMEOUT,
+        connect_timeout: int = _DEFAULT_CONNECT_TIMEOUT,
+        retries: int = _DEFAULT_RETRIES,
     ):
         self.cache_dir = cache_dir
         self.enabled = enabled
         self.cleanup_after = max(0, int(cleanup_after))
         self._session = session
+        # v0.4.1：下载超时 / 重试次数改成可配（原来写死 60s + 只试一次）
+        self.timeout = max(10, int(timeout or _DEFAULT_TIMEOUT))
+        self.connect_timeout = max(3, int(connect_timeout or _DEFAULT_CONNECT_TIMEOUT))
+        self.retries = max(0, int(retries if retries is not None else _DEFAULT_RETRIES))
         # 网易云 VIP 资源下载需要带 Cookie
         self.cookie_pairs = cookie_pairs or {}
         self._cleanup_tasks: set[asyncio.Task] = set()
@@ -74,7 +113,8 @@ class DownloadManager:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             i(
                 f"[DownloadManager] 缓存启用: dir={self.cache_dir}, "
-                f"cleanup={self.cleanup_after}s, cookies={len(self.cookie_pairs)} 个"
+                f"cleanup={self.cleanup_after}s, cookies={len(self.cookie_pairs)} 个, "
+                f"下载超时={self.timeout}s, 重试={self.retries}"
             )
         else:
             d("[DownloadManager] 缓存未启用")
@@ -101,12 +141,59 @@ class DownloadManager:
             return DownloadResult(success=True, path=target, size=target.stat().st_size)
 
         d(f"[download] 开始下载: {url[:80]} -> {target.name}")
+
+        # v0.4.1：候选地址（https 优先）+ 重试。
+        # 实机日志里的 TimeoutError 就是"只试一次 + 只试 http + 60s 顶死"三件事叠加。
+        candidates = url_candidates(url)
+        if not candidates:
+            self.stats["failures"] += 1
+            return DownloadResult(success=False, error="下载地址为空")
+
+        headers = dict(_DOWNLOAD_HEADERS)
+        cookies = self.cookie_pairs or None
+        req_timeout = aiohttp.ClientTimeout(
+            total=self.timeout, connect=self.connect_timeout, sock_read=self.timeout
+        )
+
+        failures: list[str] = []
+        rounds = max(1, self.retries + 1)
+        for attempt in range(1, rounds + 1):
+            for candidate in candidates:
+                ok, error = await self._download_once(
+                    candidate, target, headers, cookies, req_timeout
+                )
+                if ok:
+                    size = target.stat().st_size
+                    i(f"[download] 下载完成: {target.name} ({size} bytes)")
+                    self.stats["downloads"] += 1
+                    return DownloadResult(success=True, path=target, size=size)
+                failures.append(f"{candidate[:70]} -> {error}")
+                w(f"[download] 尝试 {attempt}/{rounds} 失败: {error} ({candidate[:70]})")
+            if attempt < rounds:
+                # 退避 0.5s / 1s / 1.5s…（上限 3s）。重试主要靠换 URL（https→http），
+                # 不需要等太久
+                await asyncio.sleep(min(0.5 * attempt, 3))
+
+        self.stats["failures"] += 1
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        detail = " | ".join(failures) if failures else "未知错误"
+        w(f"[download] 失败（{len(failures)} 次尝试）: {url[:80]}")
+        return DownloadResult(success=False, error=detail)
+
+    async def _download_once(
+        self,
+        url: str,
+        target: Path,
+        headers: dict,
+        cookies: Optional[dict],
+        req_timeout,
+    ) -> tuple[bool, str]:
+        """下载一次。返回 (是否成功, 失败原因)。"""
         try:
-            # 拼接请求头 + cookie（VIP 资源必须带）
-            headers = dict(_DOWNLOAD_HEADERS)
-            cookies = self.cookie_pairs or None
-            # 下载超时：单首 60s 顶到这了。Connection/Read 分别给 10s/60s
-            req_timeout = aiohttp.ClientTimeout(total=60, connect=10, sock_read=60)
             async with self._session.get(
                 url, headers=headers, cookies=cookies, timeout=req_timeout
             ) as resp:
@@ -116,11 +203,7 @@ class DownloadManager:
                         body_preview = (await resp.read())[:200]
                     except Exception:
                         pass
-                    w(
-                        f"[download] 失败: HTTP {resp.status} {url[:60]} "
-                        f"body[:200]={body_preview!r}"
-                    )
-                    resp.raise_for_status()
+                    return False, f"HTTP {resp.status} body[:200]={body_preview!r}"
                 with target.open("wb") as f:
                     total = 0
                     max_bytes = 200 * 1024 * 1024  # 200MB 上限
@@ -133,24 +216,14 @@ class DownloadManager:
                                 )
                                 f.close()
                                 target.unlink(missing_ok=True)
-                                return DownloadResult(
-                                    success=False,
-                                    error=f"音频文件超过 {max_bytes // 1024 // 1024}MB 上限",
+                                return (
+                                    False,
+                                    f"音频文件超过 {max_bytes // 1024 // 1024}MB 上限",
                                 )
                             f.write(chunk)
-            size = target.stat().st_size
-            i(f"[download] 下载完成: {target.name} ({size} bytes)")
-            self.stats["downloads"] += 1
-            return DownloadResult(success=True, path=target, size=size)
+            return True, ""
         except Exception as exc:  # noqa: BLE001
-            w(f"[download] 失败: {url} -> {type(exc).__name__}: {exc}")
-            self.stats["failures"] += 1
-            if target.exists():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
-            return DownloadResult(success=False, error=f"{type(exc).__name__}: {exc}")
+            return False, f"{type(exc).__name__}: {exc}"
 
     def schedule_cleanup(self, path: Path | None) -> None:
         if not self.enabled or not path or not path.exists():

@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ..logger import get_logger
 from ..lyric_tools import plain_lyric
@@ -52,6 +52,8 @@ class NeteaseParser(BaseParser):
     def __init__(self, cookie_str: str, quality: str = "lossless", **_: Any):
         super().__init__(api_base="inproc://netease", http=None, quality=quality, timeout=30)
         self.cookie_str = cookie_str or ""
+        # 最近一次解析的歌曲 ID：下载失败时用它重新取直链
+        self._last_song_id: str = ""
 
     async def health_check(self) -> bool:
         """只要 cookie 配了就视为可用（无网络/凭据错误由具体请求抛出）。"""
@@ -64,6 +66,7 @@ class NeteaseParser(BaseParser):
         music_id = self._normalize_id(identifier)
         if not music_id:
             return SongMetadata.from_error(self.name, identifier, "无法提取网易云音乐 ID")
+        self._last_song_id = music_id
 
         cookies = _parse_cookie_str(self.cookie_str)
         if not cookies:
@@ -127,6 +130,35 @@ class NeteaseParser(BaseParser):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"网易云搜索失败: {e}")
             return []
+
+    async def refetch_audio_url(self, level: str) -> Optional[Dict[str, Any]]:
+        """按指定音质重新取一条网易云直链（下载失败降级用）。
+
+        直链是带签名的临时 URL：重新调一次 url_v1 会拿到新签名、新地址，
+        顺便也能把音质降下来（无损 → 极高 → 标准），文件小得多更好下。
+        """
+        song_id = self._last_song_id
+        if not song_id or not self.cookie_str:
+            return None
+        cookies = _parse_cookie_str(self.cookie_str)
+        if not cookies:
+            return None
+        try:
+            resp = await asyncio.to_thread(
+                _netease_url_v1, int(song_id), level, cookies
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"网易云重新取直链失败 (level={level}): {e}")
+            return None
+        url, fmt, size, actual = _extract_audio(resp)
+        if not url:
+            return None
+        return {
+            "url": url,
+            "format": fmt or "mp3",
+            "size": size,
+            "level": actual or level,
+        }
 
     @staticmethod
     def _normalize_id(identifier: str) -> str:

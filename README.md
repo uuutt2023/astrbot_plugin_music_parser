@@ -114,6 +114,30 @@ v0.3.15 起，插件在交给 AstrBot **之前**先用 ffmpeg 把超大音频压
   需要时打开 `message.show_lyric_translation`；
 - 回退顺序与接口调用方式参考 [astrbot_plugin_tzyc_music](https://github.com/TZYCeng/astrbot_plugin_tzyc_music)（MIT）的多音源策略，本插件为独立实现，不引入它的任何模块。
 
+## 下载失败自动降级（v0.4.1）
+
+网易云 / QQ 音乐的直链是**带签名的临时 URL**，CDN 抖动、http 被限速、大文件下不完
+都会导致下载失败。v0.4.1 把下载链路加了三层保险（默认全开，行为对老用户兼容）：
+
+1. **https 优先 + 自动退回 http**：直链是 http 时先试 https，失败再退回原地址；
+2. **超时可配 + 自动重试**：`cache.download_timeout` 默认 120 秒（原写死 60 秒），
+   `cache.download_retries` 默认再重试 1 轮（每轮都会换候选地址）；
+3. **换直链 / 降音质**：下载彻底失败后，先用**同音质重新取一条直链**
+   （直链带签名，重新取会拿到新地址），仍然失败再逐级降音质：
+
+   | 平台 | 降级顺序 |
+   | --- | --- |
+   | 网易云 | hires → lossless → exhigh → standard |
+   | QQ 音乐 | master → atmos_51 → atmos_2 → ape → flac → 320 → 128 |
+
+   从当前档位往下降，例如当前是 lossless，只会降到 exhigh、standard。
+   降级成功后直链、格式、体积、音质会同步更新，日志里会写明
+   `[send_one] 下载失败，降音质重试: lossless → exhigh`。
+
+- 全部降级都失败时，仍然按老路发直链兜底（`[send_one] 兜底发送 Plain 链接成功`）；
+- 关掉自动降级：`quality.auto_fallback = false`（恢复成"只试一次"的老行为）；
+- 用回退音源（外部 API / Meting）解析出来的歌曲没有重新取直链的能力，不参与降级。
+
 ## 视频模板（v0.4.0）
 
 `message.output_mode=video` 时使用的合成模板，可在配置或插件页面里切换：
@@ -251,6 +275,26 @@ video 模式上传本地路径时协议端 fetch 失败。v0.3.15 已改用裸�
 （不再拼 `file://` URI），并在发送失败时自动降级到 `audio` 模式重发。
 仍然失败就切到 `audio` / `link` 模式。
 
+### `[download] 失败: http://m801.music.126.net/... -> TimeoutError`
+
+直链下载超时。v0.4.1 已自动做三件事：https 优先、超时从 60s 放宽到 120s、
+失败后换直链并逐级降音质。想更快拿到歌，把 `quality.netease_level` 直接调成
+`exhigh`（320k），或者把 `cache.download_timeout` 调大。
+
+如果日志里出现 `[send_one] 下载失败，降音质重试: lossless → exhigh` 后仍然失败，
+说明这台机器到网易云 CDN 的网络本身不通（换个 `quality.netease_level` 也白搭），
+可以用 `link` 模式先把直链发出来。
+
+### `RuntimeError: File at path  does not exist` + `HTTP download failed: 500`
+
+这是 v0.4.1 修掉的插件侧 bug：降级路径把直链塞进了 `File(file=...)`，
+而 AstrBot 的 File 组件里 `file=` 是本地路径、`url=` 才是直链，
+于是文件服务拿着空路径去响应，协议端拉到 500。v0.4.1 起 URL 一律走 `url=`，
+并且 video → audio 降级时会优先用 `Record(URL)`（由 AstrBot 自己下载并转 base64，
+不依赖协议端能不能访问本地路径）。
+
+看到这条就是旧版本插件，升级到 0.4.1 即可。
+
 ### 日志里没 `[music_parser]` 字样
 
 权限被拒或者插件没加载。检查 AstrBot 控制台是否有 `astrbot_plugin_music_parser` 启动日志。
@@ -267,7 +311,8 @@ Cookie 不是会员账号。网易云换黑胶会员重新拿 Cookie，QQ 音乐
 
 ```bash
 python3 tests/test_send_pipeline.py       # 52 项断言：发送链路
-python3 tests/test_sources_templates_web.py  # 68 项断言：音源回退/歌词/模板/WebUI
+python3 tests/test_sources_templates_web.py  # 71 项断言：音源回退/歌词/模板/WebUI
+python3 tests/test_download_fallback.py      # 46 项断言：下载加固/降音质/File(URL)
 python3 tests/profile_loop_blocking.py    # 逐函数 event loop 卡顿
 python3 tests/profile_pipeline.py         # 端到端 A/B 性能
 ```
@@ -320,6 +365,7 @@ WebUI 可视化配置，schema 在 `_conf_schema.json`。常用字段：
 | parsers | tencent | 全部发送 | 关闭 / 全部发送 / 仅文本 / 仅音频 |
 | quality | netease_level | lossless | 网易云音质档 |
 | quality | tencent_level | flac | QQ 音质档 |
+| quality | auto_fallback | true | 下载失败自动换直链 / 降音质 |
 | trigger | auto_parse | true | 链接自动解析 |
 | trigger | keywords | 解析音乐等 | 手动触发关键词 |
 | message | output_mode | audio | link / audio / video |
@@ -342,6 +388,8 @@ WebUI 可视化配置，schema 在 `_conf_schema.json`。常用字段：
 | sources | outer_enabled | false | 网易云官方外链兜底（回退音源 3） |
 | sources | api_timeout | 15 | 回退音源请求超时（秒） |
 | cache | enable_cache | true | 本地缓存 |
+| cache | download_timeout | 120 | 音频下载超时（秒） |
+| cache | download_retries | 1 | 下载失败重试轮数 |
 | debug | verbose_log | false | 详细日志 |
 
 ## 致谢

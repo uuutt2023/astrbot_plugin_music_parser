@@ -67,7 +67,7 @@ from .core.source_manager import SourceManager
 
 logger = get_logger()
 
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.4.1"
 
 
 @register(
@@ -113,6 +113,8 @@ class MusicParserPlugin(Star):
             enabled=cfg.cache.enable_cache,
             cleanup_after=cfg.cache.cleanup_after,
             cookie_pairs=ne_cookie_pairs,
+            timeout=cfg.cache.download_timeout,
+            retries=cfg.cache.download_retries,
         )
         self.parser_manager = ParserManager(cfg, source_manager=self.source_manager)
         i(f"[init] data_dir={data_dir}, cache_dir={cache_dir}")
@@ -365,7 +367,18 @@ class MusicParserPlugin(Star):
         return True  # video
 
     async def _download_audio(self, meta) -> Optional[Path]:
-        """下载音频文件，返回本地路径。失败返回 None。"""
+        """下载音频文件，返回本地路径。失败返回 None。
+
+        v0.4.1：下载失败不再直接放弃。实机日志里的真实故障是
+
+            [download] 失败: http://m801.music.126.net/...flac -> TimeoutError
+
+        原因有三层叠加：只试一次、只试 http（CDN 对 http 经常不吐数据）、
+        60s 顶死。修复分三步：
+            1. DownloadManager 内部：https 优先 + 可配超时 + 自动重试；
+            2. 同音质**重新取一条直链**（网易云直链带签名，重新取会拿到新地址）；
+            3. 仍失败则逐级降音质（无损 → 极高 → 标准），文件小一个数量级。
+        """
         if not self.download_manager:
             return None
         res = await self.download_manager.download(
@@ -375,7 +388,66 @@ class MusicParserPlugin(Star):
         if res.success and res.path:
             d(f"[send_one] 音频已下载到本地: {res.path}")
             return res.path
+
+        # 降级重试只在「内置解析 + 允许自动降级」时启用
+        if not getattr(self.config_manager.quality, "auto_fallback", True):
+            return None
+        # 来自回退音源（外部 API / Meting）的直链没有重新取的能力
+        if getattr(meta, "source_detail", ""):
+            return None
+        if not self.parser_manager:
+            return None
+
+        current_level = (meta.quality or "").strip().lower()
+
+        # 1) 同音质重取（签名过期是网易云直链最常见的失败原因）
+        fresh = await self.parser_manager.refetch_audio_url(
+            meta.source, current_level
+        )
+        if fresh and fresh.get("url"):
+            w(
+                f"[send_one] 下载失败，重新获取同音质直链重试: "
+                f"{current_level or '默认'}"
+            )
+            path = await self._retry_download_with(meta, fresh)
+            if path:
+                return path
+
+        # 2) 逐级降音质
+        for level in self.parser_manager.fallback_levels(meta.source, current_level):
+            fresh = await self.parser_manager.refetch_audio_url(meta.source, level)
+            if not fresh or not fresh.get("url"):
+                continue
+            w(f"[send_one] 下载失败，降音质重试: {current_level or '默认'} → {level}")
+            path = await self._retry_download_with(meta, fresh)
+            if path:
+                return path
+
+        w(f"[send_one] 所有音质降级都失败: {meta.name!r}")
         return None
+
+    async def _retry_download_with(self, meta, fresh: dict) -> Optional[Path]:
+        """用新直链重下一次；成功后同步更新 meta（直链/格式/体积/音质）。"""
+        url = (fresh or {}).get("url") or ""
+        if not url:
+            return None
+        fmt = fresh.get("format") or meta.audio_format or "mp3"
+        res = await self.download_manager.download(
+            url=url,
+            filename=self._audio_filename(meta, audio_format=fmt),
+        )
+        if not (res.success and res.path):
+            return None
+        # 只有真的下好了才更新 meta，避免兜底直链指向一条失败过的地址
+        meta.audio_url = url
+        meta.audio_format = fmt
+        if fresh.get("size"):
+            meta.audio_size = int(fresh["size"])
+        if fresh.get("level"):
+            meta.quality = fresh["level"]
+            meta.bitrate = fresh["level"]
+        d(f"[send_one] 降级下载成功: {res.path} ({fmt})")
+        return res.path
 
     async def _maybe_synth_video(
         self, meta, local_path: Optional[Path], cfg_out: dict
@@ -939,10 +1011,10 @@ class MusicParserPlugin(Star):
                             return links
         return []
 
-    def _audio_filename(self, meta) -> str:
+    def _audio_filename(self, meta, audio_format: str | None = None) -> str:
         safe_name = re.sub(r'[\\/:*?"<>|]', "_", meta.name or "audio")[:60]
         artists = "-".join(meta.artists) if meta.artists else "未知"
-        ext = meta.audio_format or "mp3"
+        ext = audio_format or meta.audio_format or "mp3"
         return f"{safe_name}-{artists}.{ext}"
 
     def _build_error_chain(self, meta):

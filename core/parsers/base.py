@@ -70,3 +70,13 @@ class BaseParser(ABC):
     async def search(self, keyword: str, limit: int = 10) -> list:
         """关键字搜索，子类按需重写。"""
         return []
+
+    async def refetch_audio_url(self, level: str) -> Optional[dict]:
+        """按指定音质重新取一条音频直链（下载失败时降级用）。
+
+        v0.4.1 新增。实机日志里网易云直链下载 60s 超时的场景很常见，
+        而直链是**带签名的临时 URL**，重新取一次往往就能拿到新的可用地址。
+
+        返回 {"url", "format", "size", "level"}；不支持或失败返回 None。
+        """
+        return None

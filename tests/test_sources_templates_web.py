@@ -468,6 +468,13 @@ def test_defaults():
     check("schema 每一层都有 type",
           all("type" in node for node in schema.values())
           and all("type" in node for node in message_items.values()))
+    cache_items = schema["cache"]["items"]
+    check("schema 里下载超时默认值一致",
+          cache_items["download_timeout"]["default"] == 120)
+    check("schema 里下载重试默认值一致",
+          cache_items["download_retries"]["default"] == 1)
+    check("schema 里自动降音质默认开启",
+          schema["quality"]["items"]["auto_fallback"]["default"] is True)
 
     metadata = dict(
         line.split(": ", 1)
@@ -485,7 +492,7 @@ def test_defaults():
 
 def main():
     print("=" * 62)
-    print("astrbot_plugin_music_parser v0.4.0 音源/歌词/模板/WebUI 回归测试")
+    print("astrbot_plugin_music_parser v0.4.1 音源/歌词/模板/WebUI 回归测试")
     print("=" * 62)
     test_source_fallback()
     test_parser_manager_fallback()

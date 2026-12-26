@@ -130,6 +130,19 @@ def _try_make_file(path_or_url: str, name_hint: str | None = None):
     v0.3.7 踩坑：File 类没有 .fromFile/.fromURL 静态方法（那是 Record 的）。
     v4.28.2 的签名是 File(name, file="", url="") —— name 是必填位置参数，
     所以第一个候选必须同时给 name，否则整条链都会落到最后一个 raise。
+
+    v0.4.1 修复（实机日志的 500）：
+        RuntimeError: File at path  does not exist.
+        → ActionFailed retcode=100 wording='HTTP download failed: 500'
+
+    根因不是 AstrBot 的锅，是我们把 URL 塞进了**错误的字段**：
+    File 的构造函数是 File(name, file="", url="")，file_ 和 url 是两个字段，
+    只有 url 才有"直链 / 需要下载"的语义。我们之前统一传 file=，于是
+        File.file_ = "http://m801.music.126.net/..."
+        → get_file() 找不到本地文件、self.url 又是空的 → 返回 ""
+        → AstrBot 把空路径注册进文件服务，协议端去 dashboard 拉
+          /api/file/{token} → FileResponse("") → 500。
+    所以：**URL 走 url=，本地路径走 file=**，不再混用。
     """
     if name_hint:
         name = name_hint
@@ -137,22 +150,26 @@ def _try_make_file(path_or_url: str, name_hint: str | None = None):
         local = Path(path_or_url)
         name = local.name if local.exists() else "audio"
 
-    # 优先尝试现代 API（AstrBot v4+）
-    for kwargs in (
-        {"file": path_or_url, "name": name},
-        {"file": path_or_url, "name": name},
-        {"path": path_or_url, "name": name},
-        {"url": path_or_url, "name": name},
-    ):
+    is_url = path_or_url.startswith("http://") or path_or_url.startswith("https://")
+    if is_url:
+        candidates = ({"name": name, "url": path_or_url},)
+    else:
+        candidates = (
+            {"name": name, "file": path_or_url},
+            {"name": name, "path": path_or_url},
+        )
+
+    for kwargs in candidates:
         try:
             return File(**kwargs)
         except TypeError:
             continue
+
     # 退化：老版本有 fromFile / fromURL
-    if hasattr(File, "fromFile"):
-        return File.fromFile(path_or_url)
-    if hasattr(File, "fromURL"):
+    if is_url and hasattr(File, "fromURL"):
         return File.fromURL(path_or_url)
+    if (not is_url) and hasattr(File, "fromFile"):
+        return File.fromFile(path_or_url)
     raise AttributeError("Cannot construct File (no matching constructor)")
 
 
@@ -193,6 +210,25 @@ def _make_record(path_or_url: str, *, local: bool):
     raise AttributeError(
         f"无法构造 Record（已尝试 {[a[0] for a in attempts]}）: {last_err}"
     )
+
+
+def _record_url_size_ok(meta: SongMetadata, max_mb: int = 8) -> bool:
+    """没有本地文件时，Record(URL) 会不会把 base64 撑爆。
+
+    AstrBot 的 Record.convert_to_base64 会先把音频转成 WAV 再 base64：
+    无损 FLAC → WAV 膨胀约 4.4 倍，40MB 的文件能变成 56MB 的单个 JSON 帧，
+    直接把 WebSocket 打爆。MP3 保留原容器，只膨胀 1.33 倍，可以放宽一点。
+
+    体积已知且明显超标 → 不要走 Record(URL)，交给 File(URL) / 直链兜底。
+    """
+    size = int(getattr(meta, "audio_size", 0) or 0)
+    if size <= 0:
+        return True  # 不知道体积 → 允许试一次，失败会被上层兜底接住
+    limit = max(1, int(max_mb)) * 1024 * 1024
+    fmt = (getattr(meta, "audio_format", "") or "").lower()
+    if fmt in ("mp3", "m4a", "aac"):
+        limit *= 4  # 保留容器，膨胀小
+    return size <= limit
 
 
 def _audio_component(
@@ -266,12 +302,18 @@ def _audio_component(
 
     # ── Record：只在完全没有本地文件时才走 URL ──
     if as_record and not local_ok and meta.audio_url:
-        try:
-            node = _make_record(meta.audio_url, local=False)
-            _log_i(f"[chain._audio] 使用 Record(URL): {meta.audio_url[:60]}...")
-            return node
-        except Exception as exc:  # noqa: BLE001
-            _log_w(f"[chain._audio] Record(URL) 构造失败: {type(exc).__name__}: {exc}")
+        if _record_url_size_ok(meta):
+            try:
+                node = _make_record(meta.audio_url, local=False)
+                _log_i(f"[chain._audio] 使用 Record(URL): {meta.audio_url[:60]}...")
+                return node
+            except Exception as exc:  # noqa: BLE001
+                _log_w(f"[chain._audio] Record(URL) 构造失败: {type(exc).__name__}: {exc}")
+        else:
+            _log_i(
+                f"[chain._audio] 直链体积 {meta.audio_size // 1024 // 1024}MB 偏大，"
+                f"跳过 Record(URL)（会被转成 base64 WAV 撑爆单帧），改用 File(URL)"
+            )
 
     if oversize:
         # ── 规则 2：体积超标，明确说明为什么不用 Record ──
@@ -409,8 +451,16 @@ def build_song_chain(
                 )
                 return [video_node]
         # 合成视频不可用或 Video 构造失败 -> 降级到 audio 模式
+        #
+        # v0.4.1 修复：降级时必须同时把 as_record 打开。
+        # video 模式下调用方强制 send_as_record=False（Video 节点不需要），
+        # 于是降级后 _audio_component 会跳过 Record(URL) 直接落到 File(URL)，
+        # 而 File(URL) 的构造方式不对 → 协议端 500 → 整首歌发不出去。
+        # 打开 as_record 后优先走 Record(URL)：由 AstrBot 自己下载并转 base64，
+        # 不依赖协议端能不能访问本地路径。
         _log_w("[chain.build] mode=video 但合成视频不可用，降级到 audio")
         mode = "audio"
+        as_record = True
 
     # === 模式 link / audio 共用前置：Plain 文本 + Image 封面 ===
     if mode in ("link", "audio"):

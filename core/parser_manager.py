@@ -20,6 +20,15 @@ from .parsers.tencent import TencentParser
 
 
 class ParserManager:
+    # 音质降级链（从高到低）。下载失败时按这个顺序逐级降。
+    #
+    # v0.4.1 新增：实机日志里网易云无损直链下载 60s 超时，直接放弃整首歌就没了。
+    # 降一档音质，文件小一个数量级（无损 ~40MB → 320k mp3 ~5MB），大概率能下完。
+    LEVEL_CHAINS = {
+        "netease": ["hires", "lossless", "exhigh", "standard"],
+        "tencent": ["master", "atmos_51", "atmos_2", "ape", "flac", "320", "128"],
+    }
+
     def __init__(self, cfg: ConfigManager, source_manager=None):
         self.cfg = cfg
         # 音源回退链（外部 API / Meting 镜像 / 官方外链）；没配置时保持原行为
@@ -50,6 +59,33 @@ class ParserManager:
 
     def get(self, platform: str) -> Optional[object]:
         return self._parsers.get(platform)
+
+    def fallback_levels(self, platform: str, current: str) -> List[str]:
+        """当前音质之下还能降到的音质列表（从高到低）。
+
+        current 不在链上时（例如配置了冷门等级），退到链尾最保守的一档。
+        """
+        chain = self.LEVEL_CHAINS.get(platform) or []
+        if not chain:
+            return []
+        cur = (current or "").strip().lower()
+        if cur in chain:
+            return chain[chain.index(cur) + 1:]
+        return [chain[-1]]
+
+    async def refetch_audio_url(self, platform: str, level: str) -> Optional[dict]:
+        """让对应解析器按指定音质重新取一条直链。失败返回 None。"""
+        parser = self._parsers.get(platform)
+        if parser is None:
+            return None
+        fn = getattr(parser, "refetch_audio_url", None)
+        if fn is None:
+            return None
+        try:
+            return await fn(level)
+        except Exception as exc:  # noqa: BLE001
+            w(f"[ParserManager] 重新取直链失败 [{platform}/{level}]: {exc}")
+            return None
 
     def enabled(self, platform: str) -> bool:
         is_supported = platform in self._parsers
