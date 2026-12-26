@@ -188,9 +188,62 @@
         "hint": "视频高度上限（按封面比例缩放）",
         "type": "int",
         "default": 1080
+      },
+      "video_template": {
+        "description": "视频合成模板",
+        "hint": "default=封面静帧（与旧版一致）；vinyl=黑胶唱片机风格（封面作为唱片标签，唱片缓慢旋转，需要 Pillow，失败自动降级到 default）。也可在插件 WebUI 页面里切换",
+        "type": "string",
+        "options": [
+          "default",
+          "vinyl"
+        ],
+        "default": "default"
+      },
+      "video_template_vinyl_speed": {
+        "description": "黑胶转速倍数",
+        "hint": "仅 vinyl 模板生效。1.0 = 12 秒一圈，0.25 ~ 4.0。想更顺滑可同时调大 message.video_fps",
+        "type": "float",
+        "default": 1.0
+      },
+      "show_lyric_translation": {
+        "description": "附带翻译歌词",
+        "hint": "仅在 show_lyric 开启时生效。默认关闭，保持原有歌词展示行为",
+        "type": "bool",
+        "default": false
       }
     },
     "type": "object"
+  },
+  "sources": {
+    "description": "音源回退链",
+    "hint": "内置解析（需要 Cookie）失败时按 外部 API → Meting 镜像 → 官方外链 的顺序回退；全部留空/关闭时只用内置解析，行为与旧版一致。歌词也会尝试从这些音源补齐",
+    "type": "object",
+    "items": {
+      "ncm_api_base": {
+        "description": "外部 NeteaseCloudMusicApi 地址",
+        "hint": "如 http://127.0.0.1:3000。用于 /song/url/v1 取音频直链、/lyric 取歌词（原文+翻译）。留空=不启用",
+        "type": "string",
+        "default": ""
+      },
+      "meting_api": {
+        "description": "Meting 镜像地址",
+        "hint": "如 https://api.qijieya.cn/meting/。音质不可控，仅作兜底。留空=不启用",
+        "type": "string",
+        "default": ""
+      },
+      "outer_enabled": {
+        "description": "启用网易云官方外链兜底",
+        "hint": "仅对非 VIP 歌曲有效，作为最后一级音源。默认关闭",
+        "type": "bool",
+        "default": false
+      },
+      "api_timeout": {
+        "description": "回退音源请求超时（秒）",
+        "hint": "单次请求超时，取值 3-120，默认 15",
+        "type": "int",
+        "default": 15
+      }
+    }
   },
   "permission": {
     "description": "权限控制",

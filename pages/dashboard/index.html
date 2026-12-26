@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>音乐解析控制台</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --border: #e3e6ea;
+    --text: #1f2430;
+    --muted: #6b7280;
+    --accent: #2f6feb;
+    --danger: #d64545;
+    --ok: #2f9e5f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --panel: #1c1f25;
+      --border: #2b3038;
+      --text: #e6e8ec;
+      --muted: #9aa1ad;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 20px 40px;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 12px; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .spacer { flex: 1; }
+  button {
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 7px 14px;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover { opacity: .9; color: #fff; }
+  button.danger { color: var(--danger); }
+  button.danger:hover { border-color: var(--danger); color: var(--danger); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  section {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 16px;
+  }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .card { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+  .card .k { color: var(--muted); font-size: 12px; }
+  .card .v { font-size: 20px; font-weight: 600; margin-top: 2px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; }
+  .tag.on { background: rgba(47, 158, 95, .16); color: var(--ok); }
+  .tag.off { background: rgba(155, 161, 173, .18); color: var(--muted); }
+  .tag.busy { background: rgba(47, 111, 235, .16); color: var(--accent); }
+  .tpl { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+  .tpl label { display: flex; gap: 9px; align-items: flex-start; cursor: pointer; }
+  .tpl .desc { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .tpl.disabled { opacity: .65; }
+  #toast {
+    position: fixed; right: 18px; bottom: 18px; max-width: 340px;
+    background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--accent);
+    border-radius: 8px; padding: 10px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.16);
+    display: none; z-index: 9;
+  }
+  #toast.err { border-left-color: var(--danger); }
+  code { background: rgba(127,127,127,.14); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>音乐解析控制台</h1>
+      <div class="sub">缓存可视化 · 视频模板 · 音源回退状态</div>
+    </div>
+    <div class="spacer"></div>
+    <button id="refresh">刷新</button>
+  </header>
+
+  <section>
+    <h2>缓存概览</h2>
+    <div class="cards" id="stat-cards"></div>
+    <div class="row" style="margin-top:14px">
+      <button id="clear-expired">清理过期缓存</button>
+      <button id="clear-all" class="danger">清理全部缓存</button>
+      <span class="sub" id="cache-dir"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>视频合成模板</h2>
+    <div id="templates"><div class="sub">加载中…</div></div>
+  </section>
+
+  <section>
+    <h2>音源回退</h2>
+    <div id="sources"><div class="sub">加载中…</div></div>
+  </section>
+
+  <section>
+    <h2>缓存文件</h2>
+    <div id="files"><div class="sub">加载中…</div></div>
+  </section>
+</div>
+
+<div id="toast"></div>
+
+<script src="/api/plugin/page/bridge-sdk.js"></script>
+<script>
+(function () {
+  "use strict";
+  var view = window.AstrBotPluginView;
+
+  function toast(message, isError) {
+    var el = document.getElementById("toast");
+    el.textContent = message;
+    el.className = isError ? "err" : "";
+    el.style.display = "block";
+    window.clearTimeout(el._timer);
+    el._timer = window.setTimeout(function () { el.style.display = "none"; }, 3200);
+  }
+
+  function fmtSize(bytes) {
+    if (!bytes) return "0 B";
+    var mb = bytes / 1024 / 1024;
+    if (mb >= 1) return mb.toFixed(2) + " MB";
+    return (bytes / 1024).toFixed(1) + " KB";
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "-";
+    var d = new Date(ts * 1000);
+    return d.toLocaleString();
+  }
+
+  function card(key, value) {
+    return '<div class="card"><div class="k">' + key + '</div><div class="v">' + value + "</div></div>";
+  }
+
+  function apiGet(path) {
+    return view.apiGet(path);
+  }
+
+  function apiPost(path, body) {
+    return view.apiPost(path, body || {});
+  }
+
+  function renderStats(stats) {
+    var counters = stats.stats || {};
+    var cards = [
+      card("缓存文件", stats.file_count),
+      card("总大小", fmtSize(stats.total_bytes)),
+      card("视频 / 音频", (stats.video_count || 0) + " / " + (stats.audio_count || 0)),
+      card("缓存命中", counters.hits || 0),
+      card("实际下载", counters.downloads || 0),
+      card("下载失败", counters.failures || 0),
+      card("占用中", stats.reserved_count || 0),
+      card("最近文件", fmtTime(stats.newest_mtime))
+    ].join("");
+    document.getElementById("stat-cards").innerHTML = cards;
+    document.getElementById("cache-dir").innerHTML =
+      "缓存目录：<code>" + (stats.cache_dir || "-") + "</code>　清理窗口 " +
+      (stats.cleanup_after || 0) + " 秒";
+  }
+
+  function renderFiles(stats) {
+    var files = stats.files || [];
+    if (!files.length) {
+      document.getElementById("files").innerHTML = '<div class="sub">缓存目录为空</div>';
+      return;
+    }
+    var rows = files.slice(0, 50).map(function (f) {
+      return "<tr><td>" + f.name + "</td><td class=\"num\">" + fmtSize(f.size) +
+        "</td><td class=\"num\">" + fmtTime(f.mtime) + "</td><td>" +
+        (f.reserved ? '<span class="tag busy">使用中</span>' : "") + "</td></tr>";
+    }).join("");
+    document.getElementById("files").innerHTML =
+      "<table><thead><tr><th>文件</th><th class=\"num\">大小</th><th class=\"num\">最近访问</th><th>状态</th></tr></thead><tbody>" +
+      rows + "</tbody></table>";
+  }
+
+  function renderTemplates(data) {
+    var current = data.current || "default";
+    var list = data.templates || [];
+    var html = list.map(function (tpl) {
+      var disabled = tpl.available ? "" : " disabled";
+      var checked = tpl.id === current ? " checked" : "";
+      var badge = tpl.available
+        ? '<span class="tag on">可用</span>'
+        : '<span class="tag off">不可用：' + (tpl.reason || "缺依赖") + "</span>";
+      return '<div class="tpl' + (tpl.available ? "" : " disabled") + '">' +
+        "<label><input type=\"radio\" name=\"tpl\" value=\"" + tpl.id + "\"" + checked + disabled + " />" +
+        "<span><strong>" + tpl.name + "</strong> <code>" + tpl.id + "</code> " + badge +
+        '<div class="desc">' + (tpl.description || "") + "</div>" +
+        (tpl.params && tpl.params.length
+          ? '<div class="desc">参数：' + tpl.params.map(function (p) {
+              return p.key + "=" + p.default;
+            }).join("，") + "</div>"
+          : "") +
+        "</span></label></div>";
+    }).join("");
+    html += '<div class="row"><button class="primary" id="save-tpl">保存模板</button>' +
+      '<span class="sub">保存后立即生效，无需重载插件。</span></div>';
+    document.getElementById("templates").innerHTML = html;
+    var save = document.getElementById("save-tpl");
+    if (save) {
+      save.addEventListener("click", function () {
+        var picked = document.querySelector('input[name="tpl"]:checked');
+        if (!picked) { toast("请先选择一个模板", true); return; }
+        apiPost("templates/select", { template: picked.value })
+          .then(function (res) {
+            toast("已切换到模板：" + (res.current || picked.value));
+            loadTemplates();
+          })
+          .catch(function (err) { toast("切换失败：" + err.message, true); });
+      });
+    }
+  }
+
+  function renderSources(data) {
+    var rows = (data.sources || []).map(function (s) {
+      return "<tr><td>" + s.name + "</td><td>" +
+        (s.enabled ? '<span class="tag on">启用</span>' : '<span class="tag off">未启用</span>') +
+        '</td><td><code>' + (s.target || "-") + "</code></td></tr>";
+    }).join("");
+    var trace = (data.last_trace || []).length
+      ? '<div class="sub" style="margin-top:10px">最近一次回退：' +
+        data.last_trace.join("；") + "</div>"
+      : "";
+    document.getElementById("sources").innerHTML =
+      '<div class="row"><span class="sub">回退链：</span>' +
+      (data.enabled ? '<span class="tag on">已启用</span>' : '<span class="tag off">未启用（只用内置解析）</span>') +
+      "</div>" +
+      (rows ? "<table><thead><tr><th>音源</th><th>状态</th><th>地址</th></tr></thead><tbody>" + rows + "</tbody></table>" :
+        '<div class="sub" style="margin-top:8px">未配置回退音源：在插件配置页的「音源回退链」里填写外部 API / Meting 镜像地址。</div>') +
+      trace;
+  }
+
+  function loadStats() {
+    return apiGet("cache/stats")
+      .then(function (stats) {
+        renderStats(stats);
+        renderFiles(stats);
+      })
+      .catch(function (err) {
+        document.getElementById("stat-cards").innerHTML =
+          card("读取失败", err.message || "缓存不可用");
+        toast("读取缓存统计失败：" + err.message, true);
+      });
+  }
+
+  function loadTemplates() {
+    return apiGet("templates")
+      .then(renderTemplates)
+      .catch(function (err) {
+        document.getElementById("templates").innerHTML =
+          '<div class="sub">模板列表读取失败：' + err.message + "</div>";
+      });
+  }
+
+  function loadSources() {
+    return apiGet("sources")
+      .then(renderSources)
+      .catch(function (err) {
+        document.getElementById("sources").innerHTML =
+          '<div class="sub">音源状态读取失败：' + err.message + "</div>";
+      });
+  }
+
+  function clearCache(expiredOnly) {
+    var label = expiredOnly ? "清理过期缓存" : "清理全部缓存";
+    if (!expiredOnly && !window.confirm("将删除缓存目录中的全部文件（正在使用的文件会自动跳过），确定继续？")) {
+      return;
+    }
+    apiPost("cache/clear", { expired_only: !!expiredOnly })
+      .then(function (res) {
+        toast(label + "完成：删除 " + (res.removed || 0) + " 个，跳过 " +
+          (res.skipped || 0) + " 个，释放 " + fmtSize(res.freed_bytes || 0));
+        loadStats();
+      })
+      .catch(function (err) { toast(label + "失败：" + err.message, true); });
+  }
+
+  document.getElementById("refresh").addEventListener("click", function () {
+    loadStats(); loadTemplates(); loadSources();
+  });
+  document.getElementById("clear-expired").addEventListener("click", function () {
+    clearCache(true);
+  });
+  document.getElementById("clear-all").addEventListener("click", function () {
+    clearCache(false);
+  });
+
+  view.ready()
+    .then(function () {
+      loadStats();
+      loadTemplates();
+      loadSources();
+    })
+    .catch(function (err) { toast("页面初始化失败：" + err.message, true); });
+})();
+</script>
+</body>
+</html>

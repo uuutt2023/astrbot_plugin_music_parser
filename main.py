@@ -63,10 +63,11 @@ from .core.link_extractor import (
 )
 from .core.logger import d, e, get_logger, i, set_verbose, w
 from .core.parser_manager import ParserManager
+from .core.source_manager import SourceManager
 
 logger = get_logger()
 
-PLUGIN_VERSION = "0.3.16"
+PLUGIN_VERSION = "0.4.0"
 
 
 @register(
@@ -79,6 +80,8 @@ class MusicParserPlugin(Star):
 
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
+        # 保留原始配置对象（AstrBotConfig），WebUI 切换模板时需要写回并持久化
+        self._raw_config = config
         self.config_manager = ConfigManager(config or {})
         cfg = self.config_manager
         set_verbose(cfg.debug.verbose_log)
@@ -86,6 +89,8 @@ class MusicParserPlugin(Star):
         self._http: Optional[aiohttp.ClientSession] = None
         self.parser_manager: Optional[ParserManager] = None
         self.download_manager: Optional[DownloadManager] = None
+        # 音源回退链：外部 API / Meting 镜像 / 官方外链（默认全部关闭）
+        self.source_manager = SourceManager(cfg)
 
         i(
             f"[init] === 音乐解析插件 v{PLUGIN_VERSION} 启动 === "
@@ -109,7 +114,7 @@ class MusicParserPlugin(Star):
             cleanup_after=cfg.cache.cleanup_after,
             cookie_pairs=ne_cookie_pairs,
         )
-        self.parser_manager = ParserManager(cfg)
+        self.parser_manager = ParserManager(cfg, source_manager=self.source_manager)
         i(f"[init] data_dir={data_dir}, cache_dir={cache_dir}")
         i(f"[init] netease cookie 解析出 {len(ne_cookie_pairs)} 个 key-value")
         i(f"[init] === 启动完成 ===")
@@ -152,8 +157,50 @@ class MusicParserPlugin(Star):
             )
             if self.download_manager:
                 self.download_manager.set_session(self._http)
+            # 回退音源复用同一个 session
+            if self.source_manager:
+                self.source_manager.set_session(self._http)
             d("[session] aiohttp.ClientSession 已创建")
         return self._http
+
+    async def initialize(self) -> None:
+        """插件加载后钩子：注册 WebUI Page 的后端接口。"""
+        try:
+            from .core.web_api import register_web_apis
+
+            register_web_apis(self.context, self)
+        except Exception as exc:  # noqa: BLE001
+            w(f"[web_api] 注册失败（不影响其它功能）: {type(exc).__name__}: {exc}")
+
+    def select_video_template(self, name: str) -> tuple[bool, str]:
+        """从 WebUI 选择视频模板：写回配置并持久化。
+
+        返回 (是否成功, 说明)。失败时当前会话不受影响（内存里已切换）。
+        """
+        from .core.video_templates import template_ids
+
+        if name not in template_ids():
+            return False, f"未知模板：{name}"
+        self.config_manager.set_video_template(name)
+        raw = self._raw_config
+        if raw is None:
+            return True, "模板已在当前会话生效（配置对象不可持久化）"
+        try:
+            message = raw.get("message")
+            if not isinstance(message, dict):
+                message = {}
+                raw["message"] = message
+            message["video_template"] = name
+        except Exception as exc:  # noqa: BLE001
+            return False, f"写回配置失败：{type(exc).__name__}: {exc}"
+        save = getattr(raw, "save_config", None)
+        if callable(save):
+            try:
+                save()
+            except Exception as exc:  # noqa: BLE001
+                return False, f"保存配置失败：{type(exc).__name__}: {exc}"
+        i(f"[video_template] 已切换到模板 {name}")
+        return True, "已保存"
 
     async def terminate(self) -> None:
         i("[terminate] 插件终止中...")
@@ -274,6 +321,9 @@ class MusicParserPlugin(Star):
         show_audio = cfg.parsers.has_audio(meta.source)
         show_cover = show_text and bool(getattr(cfg.message, "show_cover", True))
         show_lyric = show_text and bool(getattr(cfg.message, "show_lyric", False))
+        show_lyric_translation = show_lyric and bool(
+            getattr(cfg.message, "show_lyric_translation", False)
+        )
 
         # 归一化 output_mode (link / audio / video)
         mode = str(getattr(cfg.message, "output_mode", "audio") or "audio").lower().strip()
@@ -296,6 +346,7 @@ class MusicParserPlugin(Star):
             "show_audio": show_audio,
             "show_cover": show_cover,
             "show_lyric": show_lyric,
+            "show_lyric_translation": show_lyric_translation,
             "output_mode": mode,
             "send_as_record": send_as_record,
         }
@@ -364,6 +415,12 @@ class MusicParserPlugin(Star):
                 fps=int(getattr(cfg.message, "video_fps", 2) or 2),
                 max_width=int(getattr(cfg.message, "video_max_width", 1920) or 1920),
                 max_height=int(getattr(cfg.message, "video_max_height", 1080) or 1080),
+                template=str(getattr(cfg.message, "video_template", "default") or "default"),
+                template_config={
+                    "vinyl_speed": float(
+                        getattr(cfg.message, "video_template_vinyl_speed", 1.0) or 1.0
+                    )
+                },
             )
             if result:
                 d(
@@ -387,6 +444,7 @@ class MusicParserPlugin(Star):
             show_cover=cfg_out["show_cover"],
             show_audio=cfg_out["show_audio"],
             show_lyric=cfg_out["show_lyric"],
+            show_lyric_translation=cfg_out.get("show_lyric_translation", False),
             as_record=cfg_out["send_as_record"],
             local_audio_path=local_path,
             synth_video_path=synth_video,

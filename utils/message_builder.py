@@ -73,6 +73,26 @@ def _truncate_lyric(lyric: str | None, max_lines: int = 30) -> str:
     return "\n".join(lines[:max_lines]) + "\n…（歌词已截断）"
 
 
+def _lyric_for_display(
+    meta: SongMetadata, include_translation: bool = False
+) -> str:
+    """展示用歌词文本。
+
+    优先用解析层已经去掉时间轴的 lyric_text（纯文本），没有再退回原始 LRC；
+    include_translation=True 时附带翻译（message.show_lyric_translation 控制）。
+    """
+    text = (getattr(meta, "lyric_text", None) or "").strip()
+    if not text:
+        text = (meta.lyric or "").strip()
+    if not text:
+        return ""
+    if include_translation:
+        translation = (getattr(meta, "lyric_translation", None) or "").strip()
+        if translation:
+            text = f"{text}\n\n（翻译）\n{translation}"
+    return text
+
+
 def chain_node_summary(node) -> str:
     """提取 message component 的关键字段为摘要字符串。
 
@@ -327,6 +347,7 @@ def build_song_chain(
     show_cover: bool = True,
     show_audio: bool = True,
     show_lyric: bool = False,
+    show_lyric_translation: bool = False,
     as_record: bool = True,
     local_audio_path: Optional[Path] = None,
     synth_video_path: Optional[Path] = None,
@@ -412,8 +433,13 @@ def build_song_chain(
             # 只发文本+封面+直链，不下载不发音频
             if meta.audio_url:
                 chain.append(Plain(f"🔗 音频直链：{meta.audio_url}"))
-            if show_lyric and meta.lyric:
-                chain.append(Plain(_truncate_lyric(meta.lyric)))
+            lyric_text = (
+                _lyric_for_display(meta, show_lyric_translation)
+                if show_lyric
+                else ""
+            )
+            if lyric_text:
+                chain.append(Plain(_truncate_lyric(lyric_text)))
             return chain
 
         # mode == "audio": 发音频文件
@@ -424,8 +450,11 @@ def build_song_chain(
             if node is not None:
                 chain.append(node)
 
-        if show_lyric and meta.lyric:
-            chain.append(Plain(_truncate_lyric(meta.lyric)))
+        lyric_text = (
+            _lyric_for_display(meta, show_lyric_translation) if show_lyric else ""
+        )
+        if lyric_text:
+            chain.append(Plain(_truncate_lyric(lyric_text)))
 
     return chain
 

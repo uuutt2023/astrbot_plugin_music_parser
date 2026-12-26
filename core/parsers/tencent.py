@@ -12,6 +12,7 @@ import sys
 from typing import Any, Dict, List
 
 from ..logger import get_logger
+from ..lyric_tools import plain_lyric
 from .base import BaseParser, SongMetadata
 
 logger = get_logger()
@@ -101,6 +102,8 @@ class TencentParser(BaseParser):
             quality=self.quality,
             lyric=(lyric or {}).get("lyric") or None,
             tlyric=(lyric or {}).get("tylyric") or None,
+            lyric_text=plain_lyric((lyric or {}).get("lyric")),
+            lyric_translation=plain_lyric((lyric or {}).get("tylyric")),
             song_id=str(song.get("id") or song.get("mid") or ""),
         )
 

@@ -11,6 +11,10 @@ cp -r astrbot_plugin_music_parser <AstrBot 数据目录>/plugins/
 # 2. 装依赖
 pip install aiohttp requests cryptography
 
+# 可选（不装也能跑，只是对应功能不可用）
+# pip install imageio-ffmpeg   # 内嵌 ffmpeg，省去系统依赖（视频模式需要）
+# pip install Pillow           # vinyl 黑胶模板需要；缺失时自动降级为 default 模板
+
 # 3. 配 Cookie（不填也能用，但只能解析标准音质）
 ```
 
@@ -92,6 +96,57 @@ v0.3.15 起，插件在交给 AstrBot **之前**先用 ffmpeg 把超大音频压
 | `message.send_timeout` | 60 | 单次发送超时（秒），网络慢可以调大 |
 
 没装 ffmpeg 时，`record_max_mb` 以上会降级为群文件附件或直链。
+
+## 音源回退链（v0.4.0）
+
+内置解析（`vendor/netease_url`，进程内调用，需要 Cookie）失败时，可以按配置的顺序尝试备用音源：
+
+| 顺序 | 音源 | 配置 | 说明 |
+| --- | --- | --- | --- |
+| 1 | 外部 NeteaseCloudMusicApi | `sources.ncm_api_base` | `/song/url/v1` 取直链、`/song/detail` 取歌曲信息、`/lyric` 取歌词（原文 + 翻译） |
+| 2 | Meting 镜像 | `sources.meting_api` | `type=url` 取直链、`type=lyric` 取歌词；音质不可控，只作兜底 |
+| 3 | 网易云官方外链 | `sources.outer_enabled` | 只对非 VIP 歌曲有效，最后一级兜底 |
+
+- **默认全部关闭**：不填任何地址时，插件行为与旧版完全一致（只用内置解析）；
+- 回退链只对**网易云**生效，QQ 音乐目前仍只有内置解析一条路；
+- 歌词也跟着走：内置解析拿不到歌词时，会用回退音源的 `/lyric` 补一次（失败不影响发音频）；
+- 展示的歌词是去掉时间轴的纯文本（`[00:12.34]` 不会出现），翻译歌词默认不附带，
+  需要时打开 `message.show_lyric_translation`；
+- 回退顺序与接口调用方式参考 [astrbot_plugin_tzyc_music](https://github.com/TZYCeng/astrbot_plugin_tzyc_music)（MIT）的多音源策略，本插件为独立实现，不引入它的任何模块。
+
+## 视频模板（v0.4.0）
+
+`message.output_mode=video` 时使用的合成模板，可在配置或插件页面里切换：
+
+| 模板 | 说明 | 依赖 |
+| --- | --- | --- |
+| `default` | 封面静帧循环（与 v0.3.16 完全一致） | ffmpeg |
+| `vinyl` | 黑胶唱片机：封面作为唱片中心标签，唱片缓慢旋转，背景带唱臂、渐变与暗角 | ffmpeg + Pillow（可选） |
+
+- 模板不可用（缺 Pillow）或渲染失败时，**自动降级回 `default`**，并在日志里写明原因；
+- `message.video_template_vinyl_speed` 控制转速（1.0 = 12 秒一圈，可调 0.25 ~ 4.0）；
+- 想让旋转更顺滑可以调大 `message.video_fps`（帧率越高 CPU 占用越大）；
+- 视频尺寸仍按封面比例缩放，不裁切。
+
+## 插件页面（WebUI，v0.4.0）
+
+AstrBot 4.24.2+ 支持插件页面：在插件列表里打开「音乐解析控制台」可以看到
+
+- **缓存概览**：文件数、总大小、视频/音频数量、缓存命中/下载/失败次数、最近访问时间；
+- **缓存管理**：一键清理过期缓存 / 清理全部缓存（正在发送或已登记待清理的文件会自动跳过）；
+- **模板管理**：查看可用模板并切换（保存后立即生效，不用重载插件）；
+- **音源状态**：各回退音源是否启用、最近一次回退记录。
+
+页面文件在 `pages/dashboard/index.html`（宿主优先读 `views/`，`pages/` 作为别名同样识别），
+后端接口由 `context.register_web_api()` 注册：
+
+```
+GET  /astrbot_plugin_music_parser/cache/stats
+POST /astrbot_plugin_music_parser/cache/clear      {"expired_only": true}
+GET  /astrbot_plugin_music_parser/templates
+POST /astrbot_plugin_music_parser/templates/select  {"template": "vinyl"}
+GET  /astrbot_plugin_music_parser/sources
+```
 
 ## 性能
 
@@ -212,6 +267,7 @@ Cookie 不是会员账号。网易云换黑胶会员重新拿 Cookie，QQ 音乐
 
 ```bash
 python3 tests/test_send_pipeline.py       # 52 项断言：发送链路
+python3 tests/test_sources_templates_web.py  # 68 项断言：音源回退/歌词/模板/WebUI
 python3 tests/profile_loop_blocking.py    # 逐函数 event loop 卡顿
 python3 tests/profile_pipeline.py         # 端到端 A/B 性能
 ```
@@ -226,17 +282,25 @@ AstrBot 进程
 ├── main.py                  消息入口和命令
 ├── core/
 │   ├── link_extractor.py    文本/卡片 URL 提取 + 音乐域名白名单
-│   ├── parser_manager.py    平台分发
-│   ├── downloader.py        音频下载 + 缓存清理
+│   ├── parser_manager.py    平台分发 + 音源回退链接入
+│   ├── source_manager.py    回退音源（外部 API / Meting / 官方外链）+ 歌词获取
+│   ├── lyric_tools.py       LRC → 去时间轴纯文本 / 翻译合并
+│   ├── downloader.py        音频下载 + 缓存清理 + 缓存统计
 │   ├── audio_fitter.py      超大音频转 mp3（Record 体积治理）
-│   ├── video_synthesizer.py 封面+音频合成 mp4
+│   ├── ffmpeg_tools.py      ffmpeg 定位与探测（模板共用）
+│   ├── video_synthesizer.py 封面准备 + 模板调度
+│   ├── video_templates/     视频合成模板（default / vinyl）
+│   ├── web_api.py           插件页面后端接口（缓存/模板/音源）
 │   └── parsers/
 │       ├── netease.py       sys.path 注入 → import music_api
 │       └── tencent.py       sys.path 注入 → from app import QQMusic
 ├── utils/
 │   └── message_builder.py   SongMetadata → AstrBot 消息链（含 Video 拆条）
 ├── tests/
-│   └── test_send_pipeline.py 发送链路回归测试
+│   ├── test_send_pipeline.py 发送链路回归测试
+│   └── test_sources_templates_web.py 音源回退/歌词/模板/WebUI 回归测试
+├── pages/
+│   └── dashboard/index.html  插件页面（缓存可视化 + 模板选择）
 └── vendor/                  内置的开源后端源码，不修改
     ├── netease_url/         Suxiaoqinx/Netease_url
     └── tencent_url/         Suxiaoqinx/tencent_url
@@ -260,7 +324,8 @@ WebUI 可视化配置，schema 在 `_conf_schema.json`。常用字段：
 | trigger | keywords | 解析音乐等 | 手动触发关键词 |
 | message | output_mode | audio | link / audio / video |
 | message | show_cover | true | 发封面 |
-| message | show_lyric | false | 发歌词 |
+| message | show_lyric | false | 发歌词（去掉时间轴的纯文本） |
+| message | show_lyric_translation | false | 附带翻译歌词（仅 show_lyric 开启时生效） |
 | message | record_max_mb | 8 | 语音体积上限，超过自动转 mp3 |
 | message | record_bitrate_kbps | 128 | 转码目标码率上限 |
 | message | record_transcode | true | 是否自动转码 |
@@ -268,8 +333,14 @@ WebUI 可视化配置，schema 在 `_conf_schema.json`。常用字段：
 | message | video_fps | 2 | 视频帧数 |
 | message | video_max_width | 1920 | 视频最大宽度 |
 | message | video_max_height | 1080 | 视频最大高度 |
+| message | video_template | default | 视频模板：default / vinyl（黑胶） |
+| message | video_template_vinyl_speed | 1.0 | 黑胶转速倍数，1.0 = 12 秒一圈 |
 | permission | enabled_groups | 空 | 白名单群号 |
 | permission | admin_id | 空 | 管理员 ID |
+| sources | ncm_api_base | 空 | 外部 NeteaseCloudMusicApi 地址（回退音源 1） |
+| sources | meting_api | 空 | Meting 镜像地址（回退音源 2） |
+| sources | outer_enabled | false | 网易云官方外链兜底（回退音源 3） |
+| sources | api_timeout | 15 | 回退音源请求超时（秒） |
 | cache | enable_cache | true | 本地缓存 |
 | debug | verbose_log | false | 详细日志 |
 

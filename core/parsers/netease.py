@@ -11,6 +11,7 @@ import sys
 from typing import Any, Dict, List
 
 from ..logger import get_logger
+from ..lyric_tools import plain_lyric
 from .base import BaseParser, SongMetadata
 
 logger = get_logger()
@@ -96,7 +97,7 @@ class NeteaseParser(BaseParser):
         if not artists and song.get("ar"):
             artists = [a.get("name", "") for a in song["ar"] if a.get("name")]
 
-        # 3. 拿歌词
+        # 3. 拿歌词（LRC 原文 + 翻译），同时准备去掉时间轴的纯文本
         lyric, tlyric = _extract_lyric(lyric_resp)
 
         return SongMetadata(
@@ -112,6 +113,8 @@ class NeteaseParser(BaseParser):
             quality=actual_level or self.quality,
             lyric=lyric,
             tlyric=tlyric,
+            lyric_text=plain_lyric(lyric),
+            lyric_translation=plain_lyric(tlyric),
             song_id=str(music_id),
         )
 

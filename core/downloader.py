@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,10 @@ class DownloadManager:
         # 网易云 VIP 资源下载需要带 Cookie
         self.cookie_pairs = cookie_pairs or {}
         self._cleanup_tasks: set[asyncio.Task] = set()
+        # 已登记待清理 / 正在发送的文件：WebUI 清缓存时必须跳过
+        self._reserved: set[Path] = set()
+        # 命中 / 下载 / 失败计数，给 WebUI 展示
+        self.stats = {"downloads": 0, "hits": 0, "failures": 0, "cleared": 0}
         if self.enabled:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             i(
@@ -92,6 +97,7 @@ class DownloadManager:
         target = self.cache_dir / safe_filename(filename)
         if target.exists() and target.stat().st_size > 0:
             d(f"[download] 命中缓存，跳过下载: {target.name} ({target.stat().st_size}B)")
+            self.stats["hits"] += 1
             return DownloadResult(success=True, path=target, size=target.stat().st_size)
 
         d(f"[download] 开始下载: {url[:80]} -> {target.name}")
@@ -134,9 +140,11 @@ class DownloadManager:
                             f.write(chunk)
             size = target.stat().st_size
             i(f"[download] 下载完成: {target.name} ({size} bytes)")
+            self.stats["downloads"] += 1
             return DownloadResult(success=True, path=target, size=size)
         except Exception as exc:  # noqa: BLE001
             w(f"[download] 失败: {url} -> {type(exc).__name__}: {exc}")
+            self.stats["failures"] += 1
             if target.exists():
                 try:
                     target.unlink()
@@ -150,9 +158,15 @@ class DownloadManager:
         if self.cleanup_after <= 0:
             return
         d(f"[schedule_cleanup] {path.name} 将于 {self.cleanup_after}s 后清理")
+        # 登记为"占用中"：清缓存时跳过，避免发送途中被删
+        self._reserved.add(Path(path))
         task = asyncio.create_task(self._delayed_cleanup(path, self.cleanup_after))
         self._cleanup_tasks.add(task)
         task.add_done_callback(self._cleanup_tasks.discard)
+
+    def is_reserved(self, path: Path) -> bool:
+        """文件是否正在发送 / 已登记待清理。"""
+        return Path(path) in self._reserved
 
     async def _delayed_cleanup(self, path: Path, delay: int) -> None:
         try:
@@ -164,6 +178,134 @@ class DownloadManager:
             pass
         except Exception as exc:  # noqa: BLE001
             w(f"[cleanup] 失败 {path}: {exc}")
+        finally:
+            self._reserved.discard(Path(path))
+
+    # ---------- WebUI 缓存统计 / 清理 ----------
+
+    def cache_stats(self) -> dict:
+        """缓存目录快照：文件数、总大小、视频/音频数量、最近访问时间等。"""
+        files: list[dict] = []
+        total_bytes = 0
+        video_count = 0
+        audio_count = 0
+        oldest: float | None = None
+        newest: float | None = None
+        if self.cache_dir.exists():
+            try:
+                entries = list(self.cache_dir.iterdir())
+            except OSError as exc:
+                raise OSError(f"无法读取缓存目录 {self.cache_dir}: {exc}") from exc
+            for path in entries:
+                if not path.is_file():
+                    continue
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                total_bytes += st.st_size
+                if path.suffix.lower() in (".mp4", ".webm", ".mov", ".mkv"):
+                    video_count += 1
+                else:
+                    audio_count += 1
+                oldest = st.st_mtime if oldest is None else min(oldest, st.st_mtime)
+                newest = st.st_mtime if newest is None else max(newest, st.st_mtime)
+                files.append(
+                    {
+                        "name": path.name,
+                        "size": st.st_size,
+                        "mtime": st.st_mtime,
+                        "reserved": self.is_reserved(path),
+                    }
+                )
+        files.sort(key=lambda item: item["mtime"], reverse=True)
+        return {
+            "cache_dir": str(self.cache_dir),
+            "enabled": self.enabled,
+            "file_count": len(files),
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / 1024 / 1024, 2),
+            "video_count": video_count,
+            "audio_count": audio_count,
+            "oldest_mtime": oldest,
+            "newest_mtime": newest,
+            "cleanup_after": self.cleanup_after,
+            "reserved_count": len(self._reserved),
+            "stats": dict(self.stats),
+            "files": files[:200],
+        }
+
+    def clear_cache(
+        self, *, expired_only: bool = False, grace_seconds: int = 60
+    ) -> dict:
+        """清理缓存。
+
+        - 正在发送 / 已登记待清理的文件会被跳过；
+        - expired_only=True 时只清理"已经超过 cleanup_after 清理窗口"的文件；
+        - 其余情况清理全部，但保留 grace_seconds 内刚写入的文件。
+        """
+        removed = 0
+        skipped = 0
+        freed = 0
+        errors: list[str] = []
+        now = time.time()
+        threshold = self.cleanup_after if self.cleanup_after > 0 else 600
+        if not self.cache_dir.exists():
+            return {
+                "removed": 0,
+                "skipped": 0,
+                "freed_bytes": 0,
+                "errors": [],
+                "note": "缓存目录不存在",
+            }
+        try:
+            entries = list(self.cache_dir.iterdir())
+        except OSError as exc:
+            return {
+                "removed": 0,
+                "skipped": 0,
+                "freed_bytes": 0,
+                "errors": [str(exc)],
+                "note": "无法读取缓存目录",
+            }
+        for path in entries:
+            if not path.is_file():
+                continue
+            if self.is_reserved(path):
+                skipped += 1
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            age = now - st.st_mtime
+            if expired_only:
+                if age < threshold:
+                    skipped += 1
+                    continue
+            elif age < grace_seconds:
+                skipped += 1
+                continue
+            try:
+                size = st.st_size
+                path.unlink()
+                removed += 1
+                freed += size
+            except OSError as exc:
+                errors.append(f"{path.name}: {exc}")
+        self.stats["cleared"] += removed
+        i(
+            f"[cache] 清理完成: 删除 {removed} 个 / 跳过 {skipped} 个 / "
+            f"释放 {freed // 1024}KB"
+        )
+        return {
+            "removed": removed,
+            "skipped": skipped,
+            "freed_bytes": freed,
+            "freed_mb": round(freed / 1024 / 1024, 2),
+            "errors": errors,
+            "note": "",
+        }
 
     async def shutdown(self) -> None:
         for task in list(self._cleanup_tasks):

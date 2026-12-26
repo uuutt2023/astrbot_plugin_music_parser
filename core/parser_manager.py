@@ -10,16 +10,20 @@ import traceback
 from typing import List, Optional
 
 from .config_manager import ConfigManager
+from .constants import PLATFORM_NETEASE
 from .link_extractor import ExtractedLink
 from .logger import d, e, i, w
+from .lyric_tools import plain_lyric
 from .parsers.base import SongMetadata
 from .parsers.netease import NeteaseParser
 from .parsers.tencent import TencentParser
 
 
 class ParserManager:
-    def __init__(self, cfg: ConfigManager):
+    def __init__(self, cfg: ConfigManager, source_manager=None):
         self.cfg = cfg
+        # 音源回退链（外部 API / Meting 镜像 / 官方外链）；没配置时保持原行为
+        self.source_manager = source_manager
         self._parsers = {
             "netease": NeteaseParser(
                 cookie_str=cfg.cookies.netease_cookie,
@@ -65,20 +69,77 @@ class ParserManager:
         try:
             meta = await parser.parse(link.identifier)
             meta.raw = link.raw
-            if meta.error:
-                w(f"[parse] 解析失败 [{link.platform}]: {meta.error}")
-            else:
-                i(
-                    f"[parse] 解析成功 [{link.platform}]: "
-                    f"{meta.name} - {'/'.join(meta.artists) if meta.artists else '?'} "
-                    f"({meta.audio_format} {meta.bitrate})"
-                )
-            return meta
         except Exception as exc:  # noqa: BLE001
             e(f"[parse] 异常 [{link.platform}]: {exc}\n{traceback.format_exc()}")
-            return SongMetadata.from_error(
+            meta = SongMetadata.from_error(
                 source=link.platform, raw=link.raw, error=str(exc)
             )
+
+        if link.platform == PLATFORM_NETEASE and self.source_manager is not None:
+            meta = await self._apply_source_fallback(link, meta)
+
+        if meta.error:
+            w(f"[parse] 解析失败 [{link.platform}]: {meta.error}")
+        else:
+            i(
+                f"[parse] 解析成功 [{link.platform}]: "
+                f"{meta.name} - {'/'.join(meta.artists) if meta.artists else '?'} "
+                f"({meta.audio_format} {meta.bitrate})"
+                + (f" [来源: {meta.source_detail}]" if meta.source_detail else "")
+            )
+        return meta
+
+    async def _apply_source_fallback(
+        self, link: ExtractedLink, meta: SongMetadata
+    ) -> SongMetadata:
+        """主音源失败时走回退链；主音源成功但没歌词时借回退链补歌词。
+
+        回退链没配置（默认）时什么都不做，行为与之前完全一致。
+        """
+        manager = self.source_manager
+        if manager is None or not manager.enabled:
+            return meta
+
+        if not meta.ok:
+            result, trace = await manager.resolve_audio(
+                link.identifier, self.cfg.quality.netease_level
+            )
+            if not result:
+                if trace and meta.error:
+                    meta.error = f"{meta.error}（回退音源也失败：{'；'.join(trace)}）"
+                return meta
+            i(f"[parse] 主音源失败，已回退到 {result.label}")
+            return SongMetadata(
+                source=meta.source,
+                name=result.name or meta.name,
+                artists=result.artists or meta.artists,
+                album=result.album or meta.album,
+                pic_url=result.pic_url or meta.pic_url,
+                audio_url=result.url,
+                audio_format=result.fmt or "mp3",
+                audio_size=result.size,
+                bitrate=result.level or self.cfg.quality.netease_level,
+                quality=result.level or self.cfg.quality.netease_level,
+                lyric=result.lyric or meta.lyric,
+                tlyric=result.tlyric or meta.tlyric,
+                lyric_text=plain_lyric(result.lyric) or meta.lyric_text,
+                lyric_translation=plain_lyric(result.tlyric) or meta.lyric_translation,
+                song_id=meta.song_id or link.identifier,
+                raw=meta.raw,
+                source_detail=result.label,
+            )
+
+        # 主音源可用但没歌词 → 借回退音源补一次歌词（失败不影响发送）
+        if not meta.lyric:
+            lyric, tlyric = await manager.fetch_lyric(link.identifier)
+            if lyric:
+                meta.lyric = lyric
+                meta.lyric_text = plain_lyric(lyric)
+                d("[parse] 已从回退音源补齐歌词")
+            if tlyric and not meta.tlyric:
+                meta.tlyric = tlyric
+                meta.lyric_translation = plain_lyric(tlyric)
+        return meta
 
     async def parse_many(self, links: List[ExtractedLink]) -> List[SongMetadata]:
         if not links:

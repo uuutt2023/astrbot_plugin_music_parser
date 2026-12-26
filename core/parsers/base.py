@@ -28,6 +28,11 @@ class SongMetadata:
     quality: str = ""
     lyric: Optional[str] = None
     tlyric: Optional[str] = None
+    # 去掉时间轴的纯文本歌词（展示用）与翻译纯文本
+    lyric_text: Optional[str] = None
+    lyric_translation: Optional[str] = None
+    # 走回退音源时记录来源名（外部 API / Meting 镜像 / 官方外链）
+    source_detail: str = ""
     song_id: str = ""
     raw: str = ""
     error: Optional[str] = None

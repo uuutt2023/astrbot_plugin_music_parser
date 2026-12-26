@@ -73,6 +73,12 @@ class MessageConfig:
     video_max_width: int = 1920
     video_max_height: int = 1080
 
+    # 视频模板：default（封面静帧，与 v0.3.16 一致）/ vinyl（黑胶唱片机）
+    video_template: str = "default"
+    video_template_vinyl_speed: float = 1.0
+    # 歌词翻译：默认不附带，保持 show_lyric 的原有语义
+    show_lyric_translation: bool = False
+
     # v0.3.15 新增：音频体积治理
     # AstrBot 的 aiocqhttp 适配器会把 Record 组件无条件转成 base64 WAV
     # （ensure_wav → PCM → base64），40MB FLAC 会膨胀成 ~56MB 的单个 JSON 帧，
@@ -105,6 +111,20 @@ class CacheConfig:
     enable_cache: bool = True
     cache_dir: str = ""
     cleanup_after: int = 600
+
+
+@dataclass
+class SourcesConfig:
+    """音源回退链配置。
+
+    全部留空/关闭时只用内置 vendor 解析，行为与之前完全一致；
+    配置之后，主音源失败会按 外部 API → Meting 镜像 → 官方外链 的顺序回退。
+    """
+
+    ncm_api_base: str = ""
+    meting_api: str = ""
+    outer_enabled: bool = False
+    api_timeout: int = 15
 
 
 @dataclass
@@ -158,6 +178,20 @@ class ConfigManager:
             except (TypeError, ValueError):
                 return default
 
+        def _float(raw_value, default: float, *, low: float, high: float) -> float:
+            """把配置值安全转成 [low, high] 区间内的浮点数，非法值回退默认。"""
+            try:
+                return max(low, min(float(raw_value), high))
+            except (TypeError, ValueError):
+                return default
+
+        def _template(raw_value) -> str:
+            """视频模板名归一化：只认注册表里的模板名，其余回默认。"""
+            from .video_templates import template_ids
+
+            value = str(raw_value or "").strip().lower()
+            return value if value in template_ids() else "default"
+
         self.message = MessageConfig(
             opening_enabled=bool(m.get("opening_enabled", True)),
             opening_content=m.get("opening_content", "🎵 音乐解析小助手为您服务～"),
@@ -168,10 +202,23 @@ class ConfigManager:
             video_fps=_int(m.get("video_fps"), 2, low=1, high=30),
             video_max_width=_int(m.get("video_max_width"), 1920, low=64, high=4096),
             video_max_height=_int(m.get("video_max_height"), 1080, low=64, high=4096),
+            video_template=_template(m.get("video_template")),
+            video_template_vinyl_speed=_float(
+                m.get("video_template_vinyl_speed"), 1.0, low=0.25, high=4.0
+            ),
+            show_lyric_translation=bool(m.get("show_lyric_translation", False)),
             record_max_mb=_int(m.get("record_max_mb"), 8, low=1, high=100),
             record_bitrate_kbps=_int(m.get("record_bitrate_kbps"), 128, low=32, high=320),
             record_transcode=bool(m.get("record_transcode", True)),
             send_timeout=_int(m.get("send_timeout"), 60, low=5, high=600),
+        )
+
+        s = raw.get("sources") or {}
+        self.sources = SourcesConfig(
+            ncm_api_base=str(s.get("ncm_api_base", "") or "").strip(),
+            meting_api=str(s.get("meting_api", "") or "").strip(),
+            outer_enabled=bool(s.get("outer_enabled", False)),
+            api_timeout=max(3, min(int(s.get("api_timeout", 15) or 15), 120)),
         )
 
         p = raw.get("permission") or {}
@@ -193,3 +240,10 @@ class ConfigManager:
         )
 
         self.debug = DebugConfig(verbose_log=bool((raw.get("debug") or {}).get("verbose_log", False)))
+
+    def set_video_template(self, name: str) -> None:
+        """更新内存中的视频模板（WebUI 选择后立即生效，无需重载插件）。"""
+        from .video_templates import template_ids
+
+        value = str(name or "").strip().lower()
+        self.message.video_template = value if value in template_ids() else "default"

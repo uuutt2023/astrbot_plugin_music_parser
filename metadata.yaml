@@ -1,5 +1,9 @@
 name: astrbot_plugin_music_parser
 desc: 开箱即用的网易云 / QQ 音乐解析插件（进程内调用，零子进程）
-version: 0.3.16
+version: 0.4.0
 author: uuutt2023
 repo: https://github.com/uuutt2023/astrbot_plugin_music_parser
+views:
+  - name: dashboard
+    title: 音乐解析控制台
+    target: plugin_page
